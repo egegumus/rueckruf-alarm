@@ -95,6 +95,8 @@ def find_image_urls(obj, key=""):
         for v in obj:
             out += find_image_urls(v, key)
     elif isinstance(obj, str) and obj.startswith("http"):
+        if re.search(r"dummy|platzhalter|placeholder", obj, re.I):
+            return out   # site's generic "no image" picture
         if "image" in key.lower() or "bild" in key.lower() or re.search(r"\.(jpe?g|png|webp)(\?|$)", obj, re.I):
             out.append(obj)
     return list(dict.fromkeys(out))
@@ -176,7 +178,12 @@ def download_image(url):
         r = requests.get(url, headers=UA, timeout=30)
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content)).convert("RGB")
-        return img if min(img.size) >= 150 else None   # skip icons/tiny thumbnails
+        if min(img.size) < 100:
+            return None   # icons/tiny thumbnails
+        if len(img.getcolors(1 << 24) or []) < 500:
+            print("  skipped (looks like an icon, not a photo):", url)
+            return None
+        return img
     except Exception as e:
         print("  image failed:", url, e)
         return None
@@ -198,7 +205,7 @@ def page_image_urls(page_url):
     out = []
     for u in urls:
         u = urljoin(page_url, u.replace("&amp;", "&"))
-        if re.search(r"logo|icon|sprite|banner|\.svg|\.gif", u, re.I):
+        if re.search(r"logo|icon|sprite|banner|dummy|platzhalter|placeholder|\.svg|\.gif", u, re.I):
             continue
         out.append(u)
     return list(dict.fromkeys(out))
@@ -247,17 +254,26 @@ def off_image_urls(w):
 
 
 def best_photo(w):
-    """Returns (image, source) - source is 'official', 'off' or None."""
+    """Returns (image, source) - source is 'official', 'off' or None. Cached per warning."""
+    key = str(w["id"])
+    if key in _PHOTO_CACHE:
+        return _PHOTO_CACHE[key]
     sources = [
         ("official", lambda: find_image_urls(w)),
         ("official", lambda: page_image_urls(w.get("link"))),
         ("off", lambda: off_image_urls(w)),
     ]
+    result = (None, None)
     for name, get_urls in sources:
         imgs = [i for i in (download_image(u) for u in get_urls()[:8]) if i]
         if imgs:
-            return max(imgs, key=lambda i: i.width * i.height), name
-    return None, None
+            result = (max(imgs, key=lambda i: i.width * i.height), name)
+            break
+    _PHOTO_CACHE[key] = result
+    return result
+
+
+_PHOTO_CACHE = {}
 
 
 def draw_arrow_right(d, x_right, y_mid, color="white", length=48, head=18, width=7):
@@ -362,6 +378,87 @@ def render_card(w, H, path, header):
         d.text((W // 2, H - 330), "Alle Details im Beitrag", font=font(True, 44), fill="#C62828", anchor="ma")
     d.line([60, H - 130 - (150 if H >= 1500 else 0), W - 60, H - 130 - (150 if H >= 1500 else 0)], fill="#DDDDDD", width=2)
     d.text((60, H - 100 - (150 if H >= 1500 else 0)), footer, font=font(False, 30), fill="#666666")
+    img.save(path, "JPEG", quality=90)
+    return path
+
+
+def wrap_px(d, text, fnt, max_w, max_lines):
+    """Word-wrap by real pixel width; adds '…' if text is cut."""
+    words, lines, cur = str(text).split(), [], ""
+    for word in words:
+        test = f"{cur} {word}".strip()
+        if d.textlength(test, font=fnt) <= max_w:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        while lines[-1] and d.textlength(lines[-1] + " …", font=fnt) > max_w:
+            lines[-1] = lines[-1].rsplit(" ", 1)[0] if " " in lines[-1] else lines[-1][:-1]
+        lines[-1] += " …"
+    return lines
+
+
+def draw_arrow_up(d, cx, top, color="white", length=40, head=16, width=6):
+    d.line([(cx, top + head), (cx, top + length)], fill=color, width=width)
+    d.polygon([(cx, top), (cx - head, top + head + 4), (cx + head, top + head + 4)], fill=color)
+
+
+def render_story(w, path):
+    """1080x1920 Story: header, big product photo, name + reason, 'tap profile' call to action."""
+    W, H = 1080, 1920
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+
+    # header (Instagram's own UI covers roughly the top 200px, so text sits lower)
+    d.rectangle([0, 0, W, 330], fill="#C62828")
+    d.text((W // 2, 255), "NEUE WARNUNG", font=font(True, 76), fill="white", anchor="ms")
+
+    # photo area
+    box = (60, 380, W - 60, 1160)
+    d.rounded_rectangle(box, radius=36, fill="#F2F2F2")
+    photo, _ = best_photo(w)
+    if photo is not None:
+        photo = trim_borders(photo)
+        bw, bh = box[2] - box[0] - 40, box[3] - box[1] - 40
+        s = min(bw / photo.width, bh / photo.height, 5.0)
+        fg = photo.resize((int(photo.width * s), int(photo.height * s)), Image.LANCZOS)
+        img.paste(fg, (box[0] + (box[2] - box[0] - fg.width) // 2, box[1] + (box[3] - box[1] - fg.height) // 2))
+    else:
+        draw_warning_sign(d, W // 2, (box[1] + box[3]) // 2 - 130, size=260)
+
+    # product name + reason
+    y = 1210
+    p = product(w)
+    name_font = font(True, 60)
+    for line in wrap_px(d, p.get("productName") or w.get("title", ""), name_font, W - 120, 3):
+        d.text((W // 2, y), line, font=name_font, fill="#111111", anchor="ma")
+        y += 74
+    reason = w.get("warning", "")
+    if reason:
+        y += 20
+        reason_font = font(False, 42)
+        for line in wrap_px(d, f"Grund: {reason}", reason_font, W - 120, 2):
+            d.text((W // 2, y), line, font=reason_font, fill="#C62828", anchor="ma")
+            y += 54
+
+    # call to action (above Instagram's reply bar at the bottom)
+    cta_top, cta_h = 1560, 120
+    d.rounded_rectangle([140, cta_top, W - 140, cta_top + cta_h], radius=60, fill="#C62828")
+    text = "Details: Profil oben antippen"
+    cta_font = font(True, 44)
+    tw = d.textlength(text, font=cta_font)
+    x0 = (W - tw - 50) // 2
+    draw_arrow_up(d, x0 + 14, cta_top + 38)
+    d.text((x0 + 50, cta_top + cta_h // 2), text, font=cta_font, fill="white", anchor="lm")
+
+    d.text((W // 2, 1720), "Quelle: lebensmittelwarnung.de  ·  inoffizieller Bot",
+           font=font(False, 30), fill="#888888", anchor="ma")
+
     img.save(path, "JPEG", quality=90)
     return path
 
@@ -476,7 +573,7 @@ def cmd_render():
         render_product(w)
         render_card(w, 1350, card, "LEBENSMITTELWARNUNG")
         if wants_story(w, ids):
-            render_card(w, 1920, story, "NEUE WARNUNG")
+            render_story(w, story)
         print(caption(w), "\n" + "-" * 40)
 
 

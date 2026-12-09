@@ -1,0 +1,47 @@
+name: post-warnings
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # every 30 minutes (UTC; GitHub may delay runs a few minutes)
+  workflow_dispatch:          # adds a manual "Run workflow" button
+
+concurrency:
+  group: post-warnings
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Render images for new warnings
+        run: python bot.py render
+
+      - name: Push images (so Instagram can download them)
+        run: |
+          git config user.name "rueckruf-bot"
+          git config user.email "rueckruf-bot@users.noreply.github.com"
+          git add images/
+          git diff --cached --quiet || (git commit -m "Add images" && git push)
+          sleep 10
+
+      - name: Publish to Instagram
+        run: python bot.py publish
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+
+      - name: Save posted state
+        if: always()   # save progress even if a later post failed
+        run: |
+          git add posted.json
+          git diff --cached --quiet || (git commit -m "Update posted.json" && git push)

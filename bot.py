@@ -258,6 +258,11 @@ def best_photo(w):
     key = str(w["id"])
     if key in _PHOTO_CACHE:
         return _PHOTO_CACHE[key]
+    for ext in ("jpg", "jpeg", "png", "webp"):   # manual photo: overrides/<warning-id>.jpg
+        f = Path("overrides") / f"{key}.{ext}"
+        if f.exists():
+            _PHOTO_CACHE[key] = (Image.open(f).convert("RGB"), "override")
+            return _PHOTO_CACHE[key]
     sources = [
         ("official", lambda: find_image_urls(w)),
         ("official", lambda: page_image_urls(w.get("link"))),

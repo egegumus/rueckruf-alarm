@@ -602,7 +602,7 @@ def caption(w):
     german = keep([
         f"⚠️ {w.get('title', '')}",
         f"Produkt: {p.get('productName', '')}",
-        f"Hersteller: {p.get('manufacturer', '')}",
+        f"Hersteller: {re.sub(rf'^\s*{MANU_LABEL}\s*', '', str(p.get('manufacturer', '')), flags=re.I)}",
         f"Grund: {w.get('warning', '')}",
         f"Betroffen: {', '.join(state_names(w))}",
         f"Veröffentlicht: {published_date(w)}",

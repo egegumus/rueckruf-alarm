@@ -253,6 +253,32 @@ def off_image_urls(w):
     return urls
 
 
+def web_image_urls(w):
+    """Last resort: image search (DuckDuckGo). Only results whose title matches the product name."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return []
+    name = product(w).get("productName") or w.get("title", "")
+    name = re.sub(r",?\s*\d+[\d,.]*\s*(gramm|g|kilogramm|kg|milliliter|ml|liter|l|stück|stk)\b.*$", "", name, flags=re.I)
+    name = re.sub(r"\b(verschiedene|sorten|charge|mhd)\b", "", name, flags=re.I).strip(" ,-")
+    words = [x.lower() for x in re.findall(r"\w{3,}", name)]
+    if not words:
+        return []
+    try:
+        results = DDGS().images(name, region="de-de", safesearch="moderate", max_results=15)
+    except Exception as e:
+        print("  web search failed:", e)
+        return []
+    urls = []
+    for res in results:
+        title = (res.get("title") or "").lower()
+        score = sum(1 for x in words if x in title) / len(words)
+        if score >= 0.6 and not re.search(r"\.(svg|gif)(\?|$)", res.get("image", ""), re.I):
+            urls.append(res["image"])
+    return urls[:3]   # keep search ranking; best_photo picks the largest of these
+
+
 def best_photo(w):
     """Returns (image, source) - source is 'official', 'off' or None. Cached per warning."""
     key = str(w["id"])
@@ -267,6 +293,7 @@ def best_photo(w):
         ("official", lambda: find_image_urls(w)),
         ("official", lambda: page_image_urls(w.get("link"))),
         ("off", lambda: off_image_urls(w)),
+        ("web", lambda: web_image_urls(w)),
     ]
     result = (None, None)
     for name, get_urls in sources:
@@ -343,6 +370,8 @@ def render_product(w):
         fg = photo.resize((int(photo.width * scale), int(photo.height * scale)), Image.LANCZOS)
         canvas.paste(fg, ((W - fg.width) // 2, BAR + (H - BAR - fg.height) // 2))
         product_bar(canvas, W, BAR)
+        if source == "web":
+            symbol_badge(ImageDraw.Draw(canvas), W - 30, H - 30)
 
     path = IMG_DIR / f"{w['id']}_product.jpg"
     canvas.save(path, "JPEG", quality=92)
@@ -413,6 +442,15 @@ def draw_arrow_up(d, cx, top, color="white", length=40, head=16, width=6):
     d.polygon([(cx, top), (cx - head, top + head + 4), (cx + head, top + head + 4)], fill=color)
 
 
+def symbol_badge(d, right, bottom):
+    """Small 'Symbolbild' tag in the bottom-right corner (for photos found by web search)."""
+    f = font(True, 30)
+    text = "Symbolbild"
+    tw = d.textlength(text, font=f)
+    d.rounded_rectangle([right - tw - 36, bottom - 56, right, bottom], radius=14, fill=(0, 0, 0))
+    d.text((right - 18, bottom - 28), text, font=f, fill="white", anchor="rm")
+
+
 def render_story(w, path):
     """1080x1920 Story: header, big product photo, name + reason, 'tap profile' call to action."""
     W, H = 1080, 1920
@@ -426,13 +464,15 @@ def render_story(w, path):
     # photo area
     box = (60, 380, W - 60, 1160)
     d.rounded_rectangle(box, radius=36, fill="#F2F2F2")
-    photo, _ = best_photo(w)
+    photo, source = best_photo(w)
     if photo is not None:
         photo = trim_borders(photo)
         bw, bh = box[2] - box[0] - 40, box[3] - box[1] - 40
         s = min(bw / photo.width, bh / photo.height, 5.0)
         fg = photo.resize((int(photo.width * s), int(photo.height * s)), Image.LANCZOS)
         img.paste(fg, (box[0] + (box[2] - box[0] - fg.width) // 2, box[1] + (box[3] - box[1] - fg.height) // 2))
+        if source == "web":
+            symbol_badge(d, box[2] - 20, box[3] - 20)
     else:
         draw_warning_sign(d, W // 2, (box[1] + box[3]) // 2 - 130, size=260)
 
@@ -476,8 +516,11 @@ def paths(w):
 # ---------------- caption ----------------
 def photo_credit(w):
     f = IMG_DIR / f"{w['id']}_source.txt"
-    if f.exists() and f.read_text(encoding="utf-8").strip() == "off":
+    source = f.read_text(encoding="utf-8").strip() if f.exists() else ""
+    if source == "off":
         return "Produktfoto: Open Food Facts (openfoodfacts.org), CC BY-SA"
+    if source == "web":
+        return "Symbolbild aus dem Internet – kann vom betroffenen Produkt abweichen. Maßgeblich sind die Angaben der Originalmeldung."
     return ""
 
 

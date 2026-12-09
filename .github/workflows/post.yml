@@ -2,8 +2,12 @@ name: post-warnings
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # every 30 minutes (UTC; GitHub may delay runs a few minutes)
-  workflow_dispatch:          # adds a manual "Run workflow" button
+    - cron: "7-59/10 * * * *"   # every 10 min at :07, :17, ... (avoids GitHub's busy :00)
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Backfill: post the newest N existing warnings (0 = normal run)"
+        default: "0"
 
 concurrency:
   group: post-warnings
@@ -12,36 +16,39 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write
+    env:
+      BACKFILL: ${{ github.event.inputs.backfill || '0' }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - run: pip install -r requirements.txt
 
-      - name: Render images for new warnings
+      - name: Render images
         run: python bot.py render
 
-      - name: Push images (so Instagram can download them)
+      - name: Push images
         run: |
           git config user.name "rueckruf-bot"
           git config user.email "rueckruf-bot@users.noreply.github.com"
           git add images/
-          git diff --cached --quiet || (git commit -m "Add images" && git push)
-          sleep 10
+          git diff --cached --quiet || (git commit -m "Add images" && git push && sleep 15)
 
-      - name: Publish to Instagram
+      - name: Publish
         run: python bot.py publish
         env:
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
 
-      - name: Save posted state
-        if: always()   # save progress even if a later post failed
+      - name: Save state
+        if: always()
         run: |
-          git add posted.json
-          git diff --cached --quiet || (git commit -m "Update posted.json" && git push)
+          git add posted.json published.json
+          git diff --cached --quiet || (git commit -m "Update state" && git push)

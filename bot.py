@@ -1,4 +1,4 @@
-import json, os, sys, textwrap, time, datetime as dt
+import io, json, os, re, sys, textwrap, time, datetime as dt
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import requests
@@ -7,93 +7,227 @@ from PIL import Image, ImageDraw, ImageFont
 DATA_API = "https://megov.bayern.de/verbraucherschutz/baystmuv-verbraucherinfo/rest/api/warnings/merged"
 DATA_AUTH = "baystmuv-vi-1.0 os=ios, key=9d9e8972-ff15-4943-8fea-117b5a973c61"
 IG = "https://graph.facebook.com/v21.0"
-MAX_POSTS_PER_RUN = 5
 
-STATE = Path("posted.json")
+MAX_POSTS_PER_RUN = 5          # normal mode
+MAX_BACKFILL_PER_RUN = 10      # backfill mode
+BACKFILL_PAUSE_SECONDS = 60    # pause between backfill posts (looks less spammy)
+
+SEEN = Path("posted.json")         # IDs to skip in normal mode (incl. those marked by `init`)
+PUBLISHED = Path("published.json") # IDs actually posted -> media IDs (prevents duplicates)
 IMG_DIR = Path("images")
+UA = {"User-Agent": "Mozilla/5.0 (rueckruf-alarm bot)"}
 
 
-# ---------- data ----------
-def fetch_warnings():
-    body = {"food": {"rows": 30, "sort": "publishedDate desc, title asc",
+# ---------------- state ----------------
+def load(path, default):
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+
+
+def backfill_n():
+    return int(os.environ.get("BACKFILL") or 0)
+
+
+# ---------------- data ----------------
+def fetch_warnings(rows=30):
+    body = {"food": {"rows": rows, "sort": "publishedDate desc, title asc",
                      "start": 0, "fq": ["publishedDate > 0"]}}
     r = requests.post(DATA_API, json=body, headers={"Authorization": DATA_AUTH}, timeout=30)
     r.raise_for_status()
     return r.json()["response"]["docs"]
 
 
-def load_posted():
-    return set(json.loads(STATE.read_text(encoding="utf-8")))
+def candidates():
+    published = load(PUBLISHED, {})
+    n = backfill_n()
+    if n:
+        ws = [w for w in fetch_warnings(rows=max(n, 30))[:n] if str(w["id"]) not in published]
+        limit = MAX_BACKFILL_PER_RUN
+    else:
+        seen = set(load(SEEN, []))
+        ws = [w for w in fetch_warnings() if str(w["id"]) not in seen and str(w["id"]) not in published]
+        limit = MAX_POSTS_PER_RUN
+    return sorted(ws, key=lambda w: w["publishedDate"])[:limit]
 
 
-def save_posted(ids):
-    STATE.write_text(json.dumps(sorted(ids), indent=1), encoding="utf-8")
-
-
-def new_warnings():
-    posted = load_posted()
-    ws = [w for w in fetch_warnings() if str(w["id"]) not in posted]
-    return sorted(ws, key=lambda w: w["publishedDate"])[:MAX_POSTS_PER_RUN]
-
-
-# ---------- field helpers (API fields can vary, so be defensive) ----------
+# ---------------- field helpers ----------------
 def product(w):
     return w.get("product") or {}
 
 
-def states(w):
+def state_names(w):
     out = []
     for s in w.get("affectedStates") or []:
         out.append(s.get("name", "") if isinstance(s, dict) else str(s))
-    return ", ".join(x for x in out if x)
+    return [x for x in out if x]
 
 
-def published(w):
+def published_date(w):
     return dt.datetime.fromtimestamp(w["publishedDate"] / 1000, ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y")
 
 
-# ---------- image ----------
-def render(w) -> Path:
-    IMG_DIR.mkdir(exist_ok=True)
-    W, H = 1080, 1350
+def find_image_urls(obj, key=""):
+    """Collect all image URLs anywhere in the warning JSON."""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out += find_image_urls(v, k)
+    elif isinstance(obj, list):
+        for v in obj:
+            out += find_image_urls(v, key)
+    elif isinstance(obj, str) and obj.startswith("http"):
+        if "image" in key.lower() or "bild" in key.lower() or re.search(r"\.(jpe?g|png|webp)(\?|$)", obj, re.I):
+            out.append(obj)
+    return list(dict.fromkeys(out))
+
+
+# ---------------- hashtags ----------------
+TAG_RULES = [
+    # hazards
+    (r"salmonell", "#Salmonellen"),
+    (r"listeri", "#Listerien"),
+    (r"e\.\s?coli|stec|ehec", "#EColi"),
+    (r"schimmel", "#Schimmel"),
+    (r"fremdkörper|glassplitter|glasstück|metall|kunststoff|plastik", "#Fremdkörper"),
+    (r"allergen|nicht deklariert|nicht gekennzeichnet|nicht angegeben", "#Allergie"),
+    (r"gluten", "#Glutenfrei"),
+    (r"erdnuss|haselnuss|mandel|cashew|walnuss|pistazie", "#Nussallergie"),
+    (r"ethylenoxid", "#Ethylenoxid"),
+    (r"pestizid|pflanzenschutz", "#Pestizide"),
+    (r"aflatoxin|mykotoxin|ochratoxin", "#Mykotoxine"),
+    (r"botulinum|clostridi", "#Botulismus"),
+    # product groups
+    (r"käse", "#Käse"),
+    (r"wurst|salami|schinken|aufschnitt", "#Wurst"),
+    (r"fleisch|hähnchen|geflügel|rind|schwein|hack", "#Fleisch"),
+    (r"fisch|lachs|thunfisch|garnele|shrimp", "#Fisch"),
+    (r"milch|joghurt|quark|sahne|butter", "#Milchprodukte"),
+    (r"schokolade|praline|süßware|bonbon|keks|gebäck", "#Süßigkeiten"),
+    (r"brot|brötchen|backware", "#Backwaren"),
+    (r"nahrungsergänzung|kapsel|tablette", "#Nahrungsergänzungsmittel"),
+    (r"baby|säugling|kleinkind", "#Babynahrung"),
+    (r"saft|getränk|limonade|mineralwasser|bier|wein", "#Getränke"),
+    (r"gewürz|pfeffer|paprika|curry|kurkuma|chili", "#Gewürze"),
+    (r"obst|gemüse|salat|beere|tiefkühl", "#ObstUndGemüse"),
+    (r"nudel|pasta|reis|mehl|müsli", "#Grundnahrungsmittel"),
+    (r"vegan", "#Vegan"),
+    (r"\bbio\b", "#Bio"),
+    # retailers
+    (r"\baldi\b", "#Aldi"), (r"\blidl\b", "#Lidl"), (r"\brewe\b", "#Rewe"),
+    (r"\bedeka\b", "#Edeka"), (r"\bkaufland\b", "#Kaufland"), (r"\bpenny\b", "#Penny"),
+    (r"\bnetto\b", "#Netto"), (r"\bnorma\b", "#Norma"), (r"\bglobus\b", "#Globus"),
+    (r"\bdm\b", "#dm"), (r"\brossmann\b", "#Rossmann"),
+]
+BASE_TAGS = ["#Rückruf", "#Lebensmittelwarnung", "#Produktrückruf", "#Verbraucherschutz"]
+
+
+def tagify(text):
+    t = re.sub(r"\W", "", text.title())
+    return f"#{t}" if len(t) >= 3 else None
+
+
+def hashtags(w):
+    p = product(w)
+    text = " ".join(str(x) for x in [w.get("title"), p.get("productName"), p.get("manufacturer"),
+                                     w.get("warning"), json.dumps(p, ensure_ascii=False)] if x).lower()
+    tags = list(BASE_TAGS)
+    tags += [tag for pattern, tag in TAG_RULES if re.search(pattern, text)]
+
+    manu = (p.get("manufacturer") or "").split(",")[0]
+    manu = re.sub(r"\b(gmbh|co|kg|ag|ug|e\.?k|ohg|mbh|ltd|inc|s\.?a|b\.?v)\b\.?", "", manu, flags=re.I)
+    if (tag := tagify(" ".join(manu.split()[:2]))):
+        tags.append(tag)
+
+    states = state_names(w)
+    if 0 < len(states) < 16:
+        tags += [t for s in states if (t := tagify(s))]
+    elif len(states) >= 16:
+        tags.append("#Bundesweit")
+
+    return list(dict.fromkeys(tags))[:25]
+
+
+# ---------------- images ----------------
+def font(bold, size):
+    return ImageFont.truetype(f"fonts/Roboto-{'Bold' if bold else 'Regular'}.ttf", size)
+
+
+def render_product(w):
+    """Download the first working product photo and put it on a 1080x1350 canvas."""
+    for url in find_image_urls(w):
+        try:
+            r = requests.get(url, headers=UA, timeout=30)
+            r.raise_for_status()
+            photo = Image.open(io.BytesIO(r.content)).convert("RGB")
+        except Exception as e:
+            print("  image failed:", url, e)
+            continue
+        if min(photo.size) < 200:
+            continue  # skip icons/thumbnails
+
+        W, H, BAR = 1080, 1350, 140
+        canvas = Image.new("RGB", (W, H), "white")
+        d = ImageDraw.Draw(canvas)
+        d.rectangle([0, 0, W, BAR], fill="#C62828")
+        d.text((60, 35), "RÜCKRUF", font=font(True, 64), fill="white")
+        d.text((W - 60, 60), "→ Details", font=font(False, 36), fill="white", anchor="ra")
+
+        photo.thumbnail((W - 80, H - BAR - 80))
+        canvas.paste(photo, ((W - photo.width) // 2, BAR + (H - BAR - photo.height) // 2))
+
+        path = IMG_DIR / f"{w['id']}_product.jpg"
+        canvas.save(path, "JPEG", quality=90)
+        return path
+    return None
+
+
+def render_card(w, H, path, header):
+    W = 1080
     img = Image.new("RGB", (W, H), "white")
     d = ImageDraw.Draw(img)
-    bold = lambda s: ImageFont.truetype("fonts/Roboto-Bold.ttf", s)
-    reg = lambda s: ImageFont.truetype("fonts/Roboto-Regular.ttf", s)
-
-    d.rectangle([0, 0, W, 180], fill="#C62828")
-    d.text((60, 50), "LEBENSMITTELWARNUNG", font=bold(64), fill="white")
+    top = 180 if H < 1500 else 300   # stories: leave room for Instagram's top UI
+    d.rectangle([0, 0, W, top], fill="#C62828")
+    d.text((60, top - 120), header, font=font(True, 64), fill="white")
 
     p = product(w)
-    y = 240
+    y = top + 60
     blocks = [
-        ("Produkt", p.get("productName") or w.get("title", ""), bold, 52),
-        ("Hersteller", p.get("manufacturer", ""), reg, 40),
-        ("Grund", w.get("warning", ""), reg, 40),
-        ("Betroffene Bundesländer", states(w), reg, 34),
-        ("Veröffentlicht", published(w), reg, 34),
+        ("Produkt", p.get("productName") or w.get("title", ""), True, 52),
+        ("Hersteller", p.get("manufacturer", ""), False, 40),
+        ("Grund", w.get("warning", ""), False, 40),
+        ("Betroffene Bundesländer", ", ".join(state_names(w)), False, 34),
+        ("Veröffentlicht", published_date(w), False, 34),
     ]
-    for label, value, font, size in blocks:
+    for label, value, bold, size in blocks:
         if not value:
             continue
-        d.text((60, y), label.upper(), font=bold(28), fill="#888888")
+        d.text((60, y), label.upper(), font=font(True, 28), fill="#888888")
         y += 45
         for line in textwrap.wrap(str(value), width=int(1750 / size))[:6]:
-            d.text((60, y), line, font=font(size), fill="#111111")
+            d.text((60, y), line, font=font(bold, size), fill="#111111")
             y += int(size * 1.3)
         y += 30
-        if y > H - 200:
+        if y > H - 300:
             break
 
-    d.line([60, H - 130, W - 60, H - 130], fill="#DDDDDD", width=2)
-    d.text((60, H - 100), "Quelle: lebensmittelwarnung.de  ·  inoffizieller Bot", font=reg(30), fill="#666666")
-
-    path = IMG_DIR / f"{w['id']}.jpg"
+    footer = "Quelle: lebensmittelwarnung.de  ·  inoffizieller Bot"
+    if H >= 1500:
+        d.text((W // 2, H - 330), "Alle Details im Beitrag ↓", font=font(True, 44), fill="#C62828", anchor="ma")
+    d.line([60, H - 130 - (150 if H >= 1500 else 0), W - 60, H - 130 - (150 if H >= 1500 else 0)], fill="#DDDDDD", width=2)
+    d.text((60, H - 100 - (150 if H >= 1500 else 0)), footer, font=font(False, 30), fill="#666666")
     img.save(path, "JPEG", quality=90)
     return path
 
 
-# ---------- caption ----------
+def paths(w):
+    i = w["id"]
+    return IMG_DIR / f"{i}_product.jpg", IMG_DIR / f"{i}_card.jpg", IMG_DIR / f"{i}_story.jpg"
+
+
+# ---------------- caption ----------------
 def caption(w):
     p = product(w)
     lines = [
@@ -101,72 +235,127 @@ def caption(w):
         f"Produkt: {p.get('productName', '')}",
         f"Hersteller: {p.get('manufacturer', '')}",
         f"Grund: {w.get('warning', '')}",
-        f"Betroffen: {states(w)}",
-        f"Veröffentlicht: {published(w)}",
+        f"Betroffen: {', '.join(state_names(w))}",
+        f"Veröffentlicht: {published_date(w)}",
         f"Alle Details: {w.get('link') or 'lebensmittelwarnung.de'}",
         "Dies ist ein inoffizieller, automatischer Account. Maßgeblich ist die Originalmeldung auf lebensmittelwarnung.de.",
-        "#Rückruf #Lebensmittelwarnung #Produktrückruf #Verbraucherschutz",
+        " ".join(hashtags(w)),
     ]
     return "\n\n".join(l for l in lines if not l.rstrip().endswith(":"))[:2200]
 
 
-# ---------- instagram ----------
-def publish(image_url, text):
-    user, token = os.environ["IG_USER_ID"], os.environ["IG_TOKEN"]
-    r = requests.post(f"{IG}/{user}/media",
-                      data={"image_url": image_url, "caption": text, "access_token": token}, timeout=60)
-    if not r.ok:
-        raise RuntimeError(f"create container failed: {r.text}")
-    cid = r.json()["id"]
+# ---------------- instagram ----------------
+def user():
+    return os.environ["IG_USER_ID"]
 
-    for _ in range(20):
-        s = requests.get(f"{IG}/{cid}", params={"fields": "status_code", "access_token": token}, timeout=30).json()
+
+def api_post(path, **data):
+    r = requests.post(f"{IG}/{path}", data={**data, "access_token": os.environ["IG_TOKEN"]}, timeout=60)
+    if not r.ok:
+        raise RuntimeError(f"{path}: {r.text}")
+    return r.json()
+
+
+def create(**data):
+    cid = api_post(f"{user()}/media", **data)["id"]
+    for _ in range(30):
+        s = requests.get(f"{IG}/{cid}", params={"fields": "status_code",
+                                                "access_token": os.environ["IG_TOKEN"]}, timeout=30).json()
         if s.get("status_code") == "FINISHED":
-            break
+            return cid
         if s.get("status_code") == "ERROR":
             raise RuntimeError(f"container error: {s}")
         time.sleep(3)
-
-    r = requests.post(f"{IG}/{user}/media_publish",
-                      data={"creation_id": cid, "access_token": token}, timeout=60)
-    if not r.ok:
-        raise RuntimeError(f"publish failed: {r.text}")
-    return r.json()["id"]
+    raise RuntimeError(f"container {cid} not ready in time")
 
 
-# ---------- modes ----------
+def publish(cid):
+    return api_post(f"{user()}/media_publish", creation_id=cid)["id"]
+
+
+def post_feed(urls, text):
+    if len(urls) == 1:
+        return publish(create(image_url=urls[0], caption=text))
+    children = [create(image_url=u, is_carousel_item="true") for u in urls]
+    return publish(create(media_type="CAROUSEL", children=",".join(children), caption=text))
+
+
+def post_story(url):
+    return publish(create(image_url=url, media_type="STORIES"))
+
+
+def quota_left():
+    try:
+        r = requests.get(f"{IG}/{user()}/content_publishing_limit",
+                         params={"fields": "quota_usage,config", "access_token": os.environ["IG_TOKEN"]},
+                         timeout=30).json()
+        d = r["data"][0]
+        return d.get("config", {}).get("quota_total", 50) - d.get("quota_usage", 0)
+    except Exception:
+        return 50
+
+
+def raw_url(path):
+    repo = os.environ["GITHUB_REPOSITORY"]
+    branch = os.environ.get("GITHUB_REF_NAME", "main")
+    return f"https://raw.githubusercontent.com/{repo}/{branch}/{path.as_posix()}"
+
+
+# ---------------- modes ----------------
 def cmd_init():
-    """Mark all current warnings as posted, so the bot only posts NEW ones."""
     ids = {str(w["id"]) for w in fetch_warnings()}
-    save_posted(load_posted() | ids)
-    print(f"Marked {len(ids)} existing warnings as posted.")
+    save(SEEN, sorted(set(load(SEEN, [])) | ids))
+    print(f"Marked {len(ids)} existing warnings as seen.")
 
 
 def cmd_inspect():
-    """Print the first warning's raw JSON, to check the field names."""
-    print(json.dumps(fetch_warnings()[0], indent=2, ensure_ascii=False))
+    w = fetch_warnings()[0]
+    print(json.dumps(w, indent=2, ensure_ascii=False))
+    print("\nImage URLs found:", find_image_urls(w))
+    print("Hashtags:", " ".join(hashtags(w)))
 
 
 def cmd_render():
-    for w in new_warnings():
-        print("Rendered", render(w))
+    IMG_DIR.mkdir(exist_ok=True)
+    for w in candidates():
+        prod, card, story = paths(w)
+        print("Rendering", w["id"], "-", w.get("title", "")[:60])
+        render_product(w) or print("  (no product photo, card only)")
+        render_card(w, 1350, card, "LEBENSMITTELWARNUNG")
+        if not backfill_n():
+            render_card(w, 1920, story, "NEUE WARNUNG")
         print(caption(w), "\n" + "-" * 40)
 
 
 def cmd_publish():
-    repo = os.environ["GITHUB_REPOSITORY"]
-    branch = os.environ.get("GITHUB_REF_NAME", "main")
-    posted = load_posted()
-    for w in new_warnings():
-        path = IMG_DIR / f"{w['id']}.jpg"
-        if not path.exists():
-            print("Skipping (no image yet):", w["id"])
+    seen, published = set(load(SEEN, [])), load(PUBLISHED, {})
+    backfill = backfill_n()
+    for n, w in enumerate(candidates()):
+        wid = str(w["id"])
+        prod, card, story = paths(w)
+        if not card.exists():
+            print("Skipping (not rendered):", wid)
             continue
-        url = f"https://raw.githubusercontent.com/{repo}/{branch}/{path.as_posix()}"
-        media_id = publish(url, caption(w))
-        print("Posted", w["id"], "->", media_id)
-        posted.add(str(w["id"]))
-        save_posted(posted)   # save after each post, so a later failure doesn't cause duplicates
+        need = 1 if backfill else 2
+        if quota_left() < need:
+            print("Publishing quota reached, stopping. Remaining posts follow in the next runs.")
+            break
+        if backfill and n > 0:
+            time.sleep(BACKFILL_PAUSE_SECONDS)
+
+        urls = [raw_url(p) for p in (prod, card) if p.exists()]
+        media_id = post_feed(urls, caption(w))
+        print("Posted", wid, "->", media_id)
+        published[wid] = media_id
+        seen.add(wid)
+        save(PUBLISHED, published)
+        save(SEEN, sorted(seen))
+
+        if not backfill and story.exists():
+            try:
+                print("  story ->", post_story(raw_url(story)))
+            except Exception as e:
+                print("  story failed (feed post is fine):", e)
 
 
 if __name__ == "__main__":

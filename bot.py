@@ -154,9 +154,8 @@ def hashtags(w):
     tags = list(BASE_TAGS)
     tags += [tag for pattern, tag in TAG_RULES if re.search(pattern, text)]
 
-    manu = (p.get("manufacturer") or "").split(",")[0]
-    manu = re.sub(r"\b(gmbh|co|kg|ag|ug|e\.?k|ohg|mbh|ltd|inc|s\.?a|b\.?v)\b\.?", "", manu, flags=re.I)
-    if (tag := tagify(" ".join(manu.split()[:2]))):
+    manu_words = manufacturer_short(w).split()
+    if 0 < len(manu_words) <= 3 and (tag := tagify(" ".join(manu_words))):
         tags.append(tag)
 
     states = state_names(w)
@@ -556,19 +555,51 @@ def paths(w):
 
 
 # ---------------- caption ----------------
-def photo_credit(w):
+REASONS_EN = {
+    "krankheitserreger": "Pathogens",
+    "fremdkörper": "Foreign bodies",
+    "allergene": "Allergens",
+    "rückstände und kontaminanten": "Residues and contaminants",
+    "gesundheitsschädliche substanz": "Harmful substance",
+    "irreführung und täuschung": "Misleading labelling",
+    "sonstige gründe": "Other reasons",
+}
+STATES_EN = {
+    "Bayern": "Bavaria", "Hessen": "Hesse", "Niedersachsen": "Lower Saxony",
+    "Nordrhein-Westfalen": "North Rhine-Westphalia", "Rheinland-Pfalz": "Rhineland-Palatinate",
+    "Sachsen": "Saxony", "Sachsen-Anhalt": "Saxony-Anhalt", "Thüringen": "Thuringia",
+    "Mecklenburg-Vorpommern": "Mecklenburg-Western Pomerania",
+}
+
+
+def reason_en(w):
+    parts = [x.strip() for x in str(w.get("warning", "")).split(",") if x.strip()]
+    return ", ".join(REASONS_EN.get(x.lower(), x) for x in parts)
+
+
+def states_en(w):
+    states = state_names(w)
+    if len(states) >= 16:
+        return "all of Germany"
+    return ", ".join(STATES_EN.get(s, s) for s in states)
+
+
+def photo_credit(w, lang="de"):
     f = IMG_DIR / f"{w['id']}_source.txt"
     source = f.read_text(encoding="utf-8").strip() if f.exists() else ""
     if source == "off":
-        return "Produktfoto: Open Food Facts (openfoodfacts.org), CC BY-SA"
+        return "Produktfoto: Open Food Facts (openfoodfacts.org), CC BY-SA" if lang == "de" else ""
     if source == "web":
-        return "Symbolbild aus dem Internet – kann vom betroffenen Produkt abweichen. Maßgeblich sind die Angaben der Originalmeldung."
+        if lang == "de":
+            return "Symbolbild aus dem Internet – kann vom betroffenen Produkt abweichen. Maßgeblich sind die Angaben der Originalmeldung."
+        return "Illustrative image from the internet – may differ from the affected product."
     return ""
 
 
 def caption(w):
     p = product(w)
-    lines = [
+    keep = lambda lines: [l for l in lines if l.strip() and not l.rstrip().endswith(":")]
+    german = keep([
         f"⚠️ {w.get('title', '')}",
         f"Produkt: {p.get('productName', '')}",
         f"Hersteller: {p.get('manufacturer', '')}",
@@ -577,10 +608,24 @@ def caption(w):
         f"Veröffentlicht: {published_date(w)}",
         f"Alle Details: {w.get('link') or 'lebensmittelwarnung.de'}",
         "Dies ist ein inoffizieller, automatischer Account. Maßgeblich ist die Originalmeldung auf lebensmittelwarnung.de.",
-        photo_credit(w),
-        " ".join(hashtags(w)),
-    ]
-    return "\n\n".join(l for l in lines if l.strip() and not l.rstrip().endswith(":"))[:2200]
+        photo_credit(w, "de"),
+    ])
+    english = keep([
+        "🇬🇧 ENGLISH",
+        f"⚠️ Food recall: {p.get('productName') or w.get('title', '')}",
+        f"Manufacturer: {manufacturer_short(w)}",
+        f"Reason: {reason_en(w)}",
+        f"Affected states: {states_en(w)}",
+        f"Published: {published_date(w)}",
+        "Unofficial, automated account. The original notice on lebensmittelwarnung.de is authoritative.",
+        photo_credit(w, "en"),
+    ])
+    tags = " ".join(hashtags(w))
+
+    text = "\n\n".join(german + ["—"] + english + [tags])
+    if len(text) > 2200:   # Instagram limit: drop English rather than cutting hashtags or German text
+        text = "\n\n".join(german + [tags])
+    return text[:2200]
 
 
 # ---------------- instagram ----------------

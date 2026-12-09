@@ -319,18 +319,60 @@ def draw_warning_sign(d, cx, top, size=130, color="#C62828"):
     d.text((cx, top + h * 0.62), "!", font=font(True, int(size * 0.55)), fill="white", anchor="mm")
 
 
-def product_bar(canvas, W, BAR):
+MANU_LABEL = r"(?:deklarierter\s+)?(?:hersteller(?:\s*/\s*inverkehrbringer)?|inverkehrbringer|importeur|händler|vertrieb|hergestellt\s+für)\s*:"
+LEGAL_FORM = (r"\s+(?:gmbh|mbh|gesellschaft\s+m\.?\s?b\.?\s?h\.?|m\.b\.h\.|kgaa|ag|kg|ug|e\.\s?k\.|ohg|ltd\.?|limited"
+              r"|b\.\s?v\.|s\.\s?l\.(?:u\.)?|s\.\s?a\.(?:u\.)?|s\.r\.l\.|sdn\s+bhd|inc\.?|&\s?co\.?)(?=[\s,.]|$).*$")
+STREET = r"\s+\S*(?:straße|strasse|str\.|weg|allee|platz|ring|gasse|damm|ufer|chaussee)$"
+
+
+def manufacturer_short(w):
+    """'Inverkehrbringer: Foo GmbH & Co. KG, Bar-Str. 1, 12345 Ort' -> 'Foo'."""
+    s = str(product(w).get("manufacturer") or "").replace("\xa0", " ")
+    s = re.sub(rf"^\s*{MANU_LABEL}\s*", "", s, flags=re.I)
+    s = re.split(MANU_LABEL, s, flags=re.I)[0]          # only the first company
+    s = re.split(r",|\n| / ", s)[0]                      # drop address after comma
+    s = re.split(r"\s\S*\d", s)[0]                        # drop street number / zip
+    s = re.sub(LEGAL_FORM, "", s, flags=re.I)             # drop GmbH & Co. KG etc. (and anything after)
+    s = re.sub(STREET, "", s, flags=re.I)                 # drop trailing street name
+    s = re.sub(r"^firma\s+", "", s, flags=re.I)
+    return " ".join(s.split()).strip(" -–:&+")
+
+
+def fit_text(d, text, fnt, max_w):
+    """Shorten text with '…' until it fits max_w pixels."""
+    if d.textlength(text, font=fnt) <= max_w:
+        return text
+    while text and d.textlength(text + "…", font=fnt) > max_w:
+        text = text[:-1]
+    return text.rstrip() + "…" if text else ""
+
+
+def product_bar(canvas, W, BAR, w=None):
     d = ImageDraw.Draw(canvas)
     d.rectangle([0, 0, W, BAR], fill="#C62828")
-    d.text((50, BAR // 2), "RÜCKRUF", font=font(True, 56), fill="white", anchor="lm")
-    d.text((W - 50 - 70, BAR // 2), "Wischen", font=font(True, 44), fill="white", anchor="rm")
+    title_font, swipe_font = font(True, 56), font(True, 44)
+    d.text((50, BAR // 2), "RÜCKRUF", font=title_font, fill="white", anchor="lm")
+
+    swipe_left = W - 50 - 70 - d.textlength("Wischen", font=swipe_font)
+    d.text((W - 50 - 70, BAR // 2), "Wischen", font=swipe_font, fill="white", anchor="rm")
     draw_arrow_right(d, W - 50, BAR // 2)
+
+    manu = manufacturer_short(w) if w else ""
+    if manu:
+        x = 50 + d.textlength("RÜCKRUF", font=title_font) + 20
+        max_w = swipe_left - 30 - x
+        size = 40
+        while size > 28 and d.textlength(f"– {manu}", font=font(False, size)) > max_w:
+            size -= 2   # shrink first, cut only if still too long
+        text = fit_text(d, f"– {manu}", font(False, size), max_w)
+        if len(text) > 3:
+            d.text((x, BAR // 2 + 3), text, font=font(False, size), fill="white", anchor="lm")
     return d
 
 
 def render_placeholder(w, W, H, BAR):
     canvas = Image.new("RGB", (W, H), "#F4F4F4")
-    d = product_bar(canvas, W, BAR)
+    d = product_bar(canvas, W, BAR, w)
     name = product(w).get("productName") or w.get("title", "")
     lines = textwrap.wrap(name, width=16)[:6]
     size = 90
@@ -369,7 +411,7 @@ def render_product(w):
         scale = min(box_w / photo.width, box_h / photo.height, 5.0)
         fg = photo.resize((int(photo.width * scale), int(photo.height * scale)), Image.LANCZOS)
         canvas.paste(fg, ((W - fg.width) // 2, BAR + (H - BAR - fg.height) // 2))
-        product_bar(canvas, W, BAR)
+        product_bar(canvas, W, BAR, w)
         if source == "web":
             symbol_badge(ImageDraw.Draw(canvas), W - 30, H - 30)
 

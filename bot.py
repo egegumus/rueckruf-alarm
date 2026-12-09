@@ -10,10 +10,12 @@ IG = "https://graph.facebook.com/v21.0"
 
 MAX_POSTS_PER_RUN = 5          # normal mode
 MAX_BACKFILL_PER_RUN = 25      # backfill mode (one run does the whole backfill)
-BACKFILL_PAUSE_SECONDS = 60    # pause between backfill posts (looks less spammy)
+BACKFILL_PAUSE_SECONDS = 300   # 5 min between backfill posts (faster triggered Instagram's spam block)
 
 SEEN = Path("posted.json")         # IDs to skip in normal mode (incl. those marked by `init`)
 PUBLISHED = Path("published.json") # IDs actually posted -> media IDs (prevents duplicates)
+PAUSE = Path("pause.json")         # set when Instagram blocks publishing; runs skip posting until then
+PAUSE_HOURS = 24
 IMG_DIR = Path("images")
 UA = {"User-Agent": "Mozilla/5.0 (rueckruf-alarm bot)"}
 
@@ -717,7 +719,29 @@ def cmd_render():
         print(caption(w), "\n" + "-" * 40)
 
 
+def is_blocked_error(e):
+    """Instagram spam protection / rate limit -> pause instead of retrying."""
+    s = str(e)
+    return any(x in s for x in ("2207051", "action is blocked", '"code":4,', '"code":9,', '"code":32,', "request limit"))
+
+
+def pause_publishing(hours, reason):
+    until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
+    save(PAUSE, {"until": until.isoformat(), "reason": reason[:300]})
+    print(f"Instagram blocked publishing. Pausing until {until:%Y-%m-%d %H:%M} UTC. Reason: {reason[:200]}")
+
+
+def paused():
+    p = load(PAUSE, {})
+    if p.get("until") and dt.datetime.fromisoformat(p["until"]) > dt.datetime.now(dt.timezone.utc):
+        print(f"Publishing paused until {p['until']} (Instagram block). Skipping this run.")
+        return True
+    return False
+
+
 def cmd_publish():
+    if paused():
+        return
     seen, published = set(load(SEEN, [])), load(PUBLISHED, {})
     backfill = backfill_n()
     ids = story_ids()
@@ -736,7 +760,13 @@ def cmd_publish():
             time.sleep(BACKFILL_PAUSE_SECONDS)
 
         urls = [raw_url(p) for p in (prod, card) if p.exists()]
-        media_id = post_feed(urls, caption(w))
+        try:
+            media_id = post_feed(urls, caption(w))
+        except Exception as e:
+            if is_blocked_error(e):
+                pause_publishing(PAUSE_HOURS, str(e))
+                return
+            raise
         print("Posted", wid, "->", media_id)
         published[wid] = media_id
         seen.add(wid)
@@ -748,6 +778,9 @@ def cmd_publish():
                 print("  story ->", post_story(raw_url(story)))
             except Exception as e:
                 print("  story failed (feed post is fine):", e)
+                if is_blocked_error(e):
+                    pause_publishing(PAUSE_HOURS, str(e))
+                    return
 
 
 if __name__ == "__main__":

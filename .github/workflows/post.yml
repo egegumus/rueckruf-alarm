@@ -16,7 +16,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: write
     env:
@@ -51,4 +51,5 @@ jobs:
         if: always()
         run: |
           git add posted.json published.json
+          if [ -f pause.json ]; then git add pause.json; fi
           git diff --cached --quiet || (git commit -m "Update state" && git push)

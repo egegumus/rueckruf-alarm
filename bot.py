@@ -9,7 +9,7 @@ DATA_AUTH = "baystmuv-vi-1.0 os=ios, key=9d9e8972-ff15-4943-8fea-117b5a973c61"
 IG = "https://graph.facebook.com/v21.0"
 
 MAX_POSTS_PER_RUN = 5          # normal mode
-MAX_BACKFILL_PER_RUN = 10      # backfill mode
+MAX_BACKFILL_PER_RUN = 25      # backfill mode (one run does the whole backfill)
 BACKFILL_PAUSE_SECONDS = 60    # pause between backfill posts (looks less spammy)
 
 SEEN = Path("posted.json")         # IDs to skip in normal mode (incl. those marked by `init`)

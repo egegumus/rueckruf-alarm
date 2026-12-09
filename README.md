@@ -63,7 +63,7 @@ Nothing to do. New warnings are posted within ~10–25 minutes (GitHub may delay
 **Actions → post-warnings → Run workflow**, enter a number N for `backfill`.
 
 - Posts the newest N warnings, oldest first (newest ends up on top of the feed).
-- 10 posts per run, 1 minute apart. Run again until nothing new is posted.
+- 25 posts per run max, 1 minute apart (a run of 20 takes ~25 min).
 - Stories only for the 3 newest (`BACKFILL_STORIES`).
 - Already published warnings (`published.json`) are never posted twice.
 

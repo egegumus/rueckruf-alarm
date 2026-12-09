@@ -155,46 +155,161 @@ def font(bold, size):
     return ImageFont.truetype(f"fonts/Roboto-{'Bold' if bold else 'Regular'}.ttf", size)
 
 
-def render_product(w):
-    """Download the first working product photo and put it on a 1080x1350 canvas."""
-    from PIL import ImageFilter, ImageEnhance
+def download_image(url):
+    try:
+        r = requests.get(url, headers=UA, timeout=30)
+        r.raise_for_status()
+        img = Image.open(io.BytesIO(r.content)).convert("RGB")
+        return img if min(img.size) >= 150 else None   # skip icons/tiny thumbnails
+    except Exception as e:
+        print("  image failed:", url, e)
+        return None
 
-    for url in find_image_urls(w):
-        try:
-            r = requests.get(url, headers=UA, timeout=30)
-            r.raise_for_status()
-            photo = Image.open(io.BytesIO(r.content)).convert("RGB")
-        except Exception as e:
-            print("  image failed:", url, e)
+
+def page_image_urls(page_url):
+    """Fallback: collect product photos from the warning's web page."""
+    from urllib.parse import urljoin
+    if not page_url:
+        return []
+    try:
+        html = requests.get(page_url, headers=UA, timeout=30).text
+    except Exception as e:
+        print("  page failed:", page_url, e)
+        return []
+    urls = re.findall(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
+    urls += re.findall(r'<img[^>]+src="([^"]+)"', html)
+    urls += re.findall(r'<a[^>]+href="([^"]+\.(?:jpe?g|png|webp)[^"]*)"', html, re.I)  # links to full-size images
+    out = []
+    for u in urls:
+        u = urljoin(page_url, u.replace("&amp;", "&"))
+        if re.search(r"logo|icon|sprite|banner|\.svg|\.gif", u, re.I):
             continue
-        if min(photo.size) < 200:
-            continue  # skip icons/thumbnails
+        out.append(u)
+    return list(dict.fromkeys(out))
 
-        W, H, BAR, PAD = 1080, 1350, 100, 20
 
-        # background: blurred, lightened version of the photo filling the whole canvas
-        scale_bg = max(W / photo.width, H / photo.height)
-        bg = photo.resize((int(photo.width * scale_bg) + 1, int(photo.height * scale_bg) + 1), Image.LANCZOS)
+def trim_borders(img, tolerance=20):
+    """Cut away uniform (e.g. white) borders around the product."""
+    from PIL import ImageChops
+    bg = Image.new("RGB", img.size, img.getpixel((0, 0)))
+    diff = ImageChops.add(ImageChops.difference(img, bg), ImageChops.difference(img, bg), 2.0, -tolerance)
+    bbox = diff.getbbox()
+    if not bbox:
+        return img
+    m = 10  # keep a tiny margin
+    bbox = (max(bbox[0] - m, 0), max(bbox[1] - m, 0), min(bbox[2] + m, img.width), min(bbox[3] + m, img.height))
+    return img.crop(bbox)
+
+
+def ean_valid(code):
+    digits = [int(c) for c in code]
+    s = sum(d * (3 if i % 2 == 0 else 1) for i, d in enumerate(reversed(digits[:-1])))
+    return (10 - s % 10) % 10 == digits[-1]
+
+
+def barcodes(w):
+    """EAN-8/13 numbers mentioned in the product data (checksum-validated)."""
+    text = json.dumps(product(w), ensure_ascii=False) + " " + str(w.get("title", ""))
+    codes = re.findall(r"(?<!\d)(\d{13}|\d{8})(?!\d)", text)
+    return [c for c in dict.fromkeys(codes) if ean_valid(c)]
+
+
+def off_image_urls(w):
+    """Front photo from Open Food Facts, looked up by exact barcode."""
+    urls = []
+    for code in barcodes(w):
+        try:
+            r = requests.get(f"https://world.openfoodfacts.org/api/v2/product/{code}.json",
+                             params={"fields": "image_front_url"}, headers=UA, timeout=20).json()
+        except Exception as e:
+            print("  OFF failed:", code, e)
+            continue
+        url = (r.get("product") or {}).get("image_front_url")
+        if url:
+            urls += [re.sub(r"\.\d+\.jpg$", ".full.jpg", url), url]   # try full size first
+    return urls
+
+
+def best_photo(w):
+    """Returns (image, source) - source is 'official', 'off' or None."""
+    sources = [
+        ("official", lambda: find_image_urls(w)),
+        ("official", lambda: page_image_urls(w.get("link"))),
+        ("off", lambda: off_image_urls(w)),
+    ]
+    for name, get_urls in sources:
+        imgs = [i for i in (download_image(u) for u in get_urls()[:8]) if i]
+        if imgs:
+            return max(imgs, key=lambda i: i.width * i.height), name
+    return None, None
+
+
+def draw_arrow_right(d, x_right, y_mid, color="white", length=48, head=18, width=7):
+    d.line([(x_right - length, y_mid), (x_right - head, y_mid)], fill=color, width=width)
+    d.polygon([(x_right, y_mid), (x_right - head - 4, y_mid - head), (x_right - head - 4, y_mid + head)], fill=color)
+
+
+def draw_warning_sign(d, cx, top, size=130, color="#C62828"):
+    h = int(size * 0.87)
+    d.polygon([(cx, top), (cx - size // 2, top + h), (cx + size // 2, top + h)], fill=color)
+    d.text((cx, top + h * 0.62), "!", font=font(True, int(size * 0.55)), fill="white", anchor="mm")
+
+
+def product_bar(canvas, W, BAR):
+    d = ImageDraw.Draw(canvas)
+    d.rectangle([0, 0, W, BAR], fill="#C62828")
+    d.text((50, BAR // 2), "RÜCKRUF", font=font(True, 56), fill="white", anchor="lm")
+    d.text((W - 50 - 70, BAR // 2), "Wischen", font=font(True, 44), fill="white", anchor="rm")
+    draw_arrow_right(d, W - 50, BAR // 2)
+    return d
+
+
+def render_placeholder(w, W, H, BAR):
+    canvas = Image.new("RGB", (W, H), "#F4F4F4")
+    d = product_bar(canvas, W, BAR)
+    name = product(w).get("productName") or w.get("title", "")
+    lines = textwrap.wrap(name, width=16)[:6]
+    size = 90
+    total = len(lines) * int(size * 1.25)
+    y = BAR + (H - BAR - total) // 2 - 60
+    draw_warning_sign(d, W // 2, y - 170)
+    for line in lines:
+        d.text((W // 2, y), line, font=font(True, size), fill="#111111", anchor="ma")
+        y += int(size * 1.25)
+    d.text((W // 2, y + 40), "Kein Produktfoto verfügbar", font=font(False, 38), fill="#777777", anchor="ma")
+    return canvas
+
+
+def render_product(w):
+    """First carousel image: product photo as large as possible, or a placeholder. Always returns a path."""
+    from PIL import ImageFilter, ImageEnhance
+    W, H, BAR, PAD = 1080, 1350, 100, 10
+
+    photo, source = best_photo(w)
+    (IMG_DIR / f"{w['id']}_source.txt").write_text(source or "none", encoding="utf-8")
+    if photo is None:
+        print("  no product photo found -> placeholder")
+        canvas = render_placeholder(w, W, H, BAR)
+    else:
+        print("  photo source:", source)
+        photo = trim_borders(photo)
+
+        # background: blurred, lightened version of the photo
+        s = max(W / photo.width, H / photo.height)
+        bg = photo.resize((int(photo.width * s) + 1, int(photo.height * s) + 1), Image.LANCZOS)
         bg = bg.crop(((bg.width - W) // 2, (bg.height - H) // 2, (bg.width - W) // 2 + W, (bg.height - H) // 2 + H))
-        bg = bg.filter(ImageFilter.GaussianBlur(40))
-        canvas = ImageEnhance.Brightness(bg).enhance(1.3)
+        canvas = ImageEnhance.Brightness(bg.filter(ImageFilter.GaussianBlur(40))).enhance(1.3)
 
-        # foreground: photo as large as possible (upscale max 3x to avoid blur)
+        # foreground: fill the available area (max 5x upscale)
         box_w, box_h = W - 2 * PAD, H - BAR - 2 * PAD
-        scale = min(box_w / photo.width, box_h / photo.height, 3.0)
+        scale = min(box_w / photo.width, box_h / photo.height, 5.0)
         fg = photo.resize((int(photo.width * scale), int(photo.height * scale)), Image.LANCZOS)
         canvas.paste(fg, ((W - fg.width) // 2, BAR + (H - BAR - fg.height) // 2))
+        product_bar(canvas, W, BAR)
 
-        # top bar
-        d = ImageDraw.Draw(canvas)
-        d.rectangle([0, 0, W, BAR], fill="#C62828")
-        d.text((50, BAR // 2), "RÜCKRUF", font=font(True, 56), fill="white", anchor="lm")
-        d.text((W - 50, BAR // 2), "Wischen →", font=font(True, 44), fill="white", anchor="rm")
-
-        path = IMG_DIR / f"{w['id']}_product.jpg"
-        canvas.save(path, "JPEG", quality=92)
-        return path
-    return None
+    path = IMG_DIR / f"{w['id']}_product.jpg"
+    canvas.save(path, "JPEG", quality=92)
+    return path
 
 
 def render_card(w, H, path, header):
@@ -228,7 +343,7 @@ def render_card(w, H, path, header):
 
     footer = "Quelle: lebensmittelwarnung.de  ·  inoffizieller Bot"
     if H >= 1500:
-        d.text((W // 2, H - 330), "Alle Details im Beitrag ↓", font=font(True, 44), fill="#C62828", anchor="ma")
+        d.text((W // 2, H - 330), "Alle Details im Beitrag", font=font(True, 44), fill="#C62828", anchor="ma")
     d.line([60, H - 130 - (150 if H >= 1500 else 0), W - 60, H - 130 - (150 if H >= 1500 else 0)], fill="#DDDDDD", width=2)
     d.text((60, H - 100 - (150 if H >= 1500 else 0)), footer, font=font(False, 30), fill="#666666")
     img.save(path, "JPEG", quality=90)
@@ -241,6 +356,13 @@ def paths(w):
 
 
 # ---------------- caption ----------------
+def photo_credit(w):
+    f = IMG_DIR / f"{w['id']}_source.txt"
+    if f.exists() and f.read_text(encoding="utf-8").strip() == "off":
+        return "Produktfoto: Open Food Facts (openfoodfacts.org), CC BY-SA"
+    return ""
+
+
 def caption(w):
     p = product(w)
     lines = [
@@ -252,9 +374,10 @@ def caption(w):
         f"Veröffentlicht: {published_date(w)}",
         f"Alle Details: {w.get('link') or 'lebensmittelwarnung.de'}",
         "Dies ist ein inoffizieller, automatischer Account. Maßgeblich ist die Originalmeldung auf lebensmittelwarnung.de.",
+        photo_credit(w),
         " ".join(hashtags(w)),
     ]
-    return "\n\n".join(l for l in lines if not l.rstrip().endswith(":"))[:2200]
+    return "\n\n".join(l for l in lines if l.strip() and not l.rstrip().endswith(":"))[:2200]
 
 
 # ---------------- instagram ----------------
@@ -333,7 +456,7 @@ def cmd_render():
     for w in candidates():
         prod, card, story = paths(w)
         print("Rendering", w["id"], "-", w.get("title", "")[:60])
-        render_product(w) or print("  (no product photo, card only)")
+        render_product(w)
         render_card(w, 1350, card, "LEBENSMITTELWARNUNG")
         if not backfill_n():
             render_card(w, 1920, story, "NEUE WARNUNG")

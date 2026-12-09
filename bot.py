@@ -40,6 +40,22 @@ def fetch_warnings(rows=30):
     return r.json()["response"]["docs"]
 
 
+BACKFILL_STORIES = 3   # in backfill mode, also post Stories for the N newest warnings
+
+
+def story_ids():
+    """IDs that get a Story: all in normal mode (None), only the newest few in backfill mode."""
+    n = backfill_n()
+    if not n:
+        return None
+    newest = fetch_warnings(rows=max(n, 30))[:n]   # API returns newest first
+    return {str(w["id"]) for w in newest[:BACKFILL_STORIES]}
+
+
+def wants_story(w, ids):
+    return ids is None or str(w["id"]) in ids
+
+
 def candidates():
     published = load(PUBLISHED, {})
     n = backfill_n()
@@ -453,12 +469,13 @@ def cmd_inspect():
 
 def cmd_render():
     IMG_DIR.mkdir(exist_ok=True)
+    ids = story_ids()
     for w in candidates():
         prod, card, story = paths(w)
         print("Rendering", w["id"], "-", w.get("title", "")[:60])
         render_product(w)
         render_card(w, 1350, card, "LEBENSMITTELWARNUNG")
-        if not backfill_n():
+        if wants_story(w, ids):
             render_card(w, 1920, story, "NEUE WARNUNG")
         print(caption(w), "\n" + "-" * 40)
 
@@ -466,13 +483,15 @@ def cmd_render():
 def cmd_publish():
     seen, published = set(load(SEEN, [])), load(PUBLISHED, {})
     backfill = backfill_n()
+    ids = story_ids()
     for n, w in enumerate(candidates()):
         wid = str(w["id"])
         prod, card, story = paths(w)
         if not card.exists():
             print("Skipping (not rendered):", wid)
             continue
-        need = 1 if backfill else 2
+        with_story = wants_story(w, ids) and story.exists()
+        need = 2 if with_story else 1
         if quota_left() < need:
             print("Publishing quota reached, stopping. Remaining posts follow in the next runs.")
             break
@@ -487,7 +506,7 @@ def cmd_publish():
         save(PUBLISHED, published)
         save(SEEN, sorted(seen))
 
-        if not backfill and story.exists():
+        if with_story:
             try:
                 print("  story ->", post_story(raw_url(story)))
             except Exception as e:

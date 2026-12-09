@@ -635,9 +635,14 @@ def quota_left():
 
 
 def raw_url(path):
+    """Link to the image in this exact commit (branch links can be cached for minutes)."""
+    import subprocess
     repo = os.environ["GITHUB_REPOSITORY"]
-    branch = os.environ.get("GITHUB_REF_NAME", "main")
-    return f"https://raw.githubusercontent.com/{repo}/{branch}/{path.as_posix()}"
+    try:
+        ref = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        ref = os.environ.get("GITHUB_REF_NAME", "main")
+    return f"https://raw.githubusercontent.com/{repo}/{ref}/{path.as_posix()}"
 
 
 # ---------------- modes ----------------

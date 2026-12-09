@@ -157,6 +157,8 @@ def font(bold, size):
 
 def render_product(w):
     """Download the first working product photo and put it on a 1080x1350 canvas."""
+    from PIL import ImageFilter, ImageEnhance
+
     for url in find_image_urls(w):
         try:
             r = requests.get(url, headers=UA, timeout=30)
@@ -168,18 +170,29 @@ def render_product(w):
         if min(photo.size) < 200:
             continue  # skip icons/thumbnails
 
-        W, H, BAR = 1080, 1350, 140
-        canvas = Image.new("RGB", (W, H), "white")
+        W, H, BAR, PAD = 1080, 1350, 100, 20
+
+        # background: blurred, lightened version of the photo filling the whole canvas
+        scale_bg = max(W / photo.width, H / photo.height)
+        bg = photo.resize((int(photo.width * scale_bg) + 1, int(photo.height * scale_bg) + 1), Image.LANCZOS)
+        bg = bg.crop(((bg.width - W) // 2, (bg.height - H) // 2, (bg.width - W) // 2 + W, (bg.height - H) // 2 + H))
+        bg = bg.filter(ImageFilter.GaussianBlur(40))
+        canvas = ImageEnhance.Brightness(bg).enhance(1.3)
+
+        # foreground: photo as large as possible (upscale max 3x to avoid blur)
+        box_w, box_h = W - 2 * PAD, H - BAR - 2 * PAD
+        scale = min(box_w / photo.width, box_h / photo.height, 3.0)
+        fg = photo.resize((int(photo.width * scale), int(photo.height * scale)), Image.LANCZOS)
+        canvas.paste(fg, ((W - fg.width) // 2, BAR + (H - BAR - fg.height) // 2))
+
+        # top bar
         d = ImageDraw.Draw(canvas)
         d.rectangle([0, 0, W, BAR], fill="#C62828")
-        d.text((60, 35), "RÜCKRUF", font=font(True, 64), fill="white")
-        d.text((W - 60, 60), "→ Details", font=font(False, 36), fill="white", anchor="ra")
-
-        photo.thumbnail((W - 80, H - BAR - 80))
-        canvas.paste(photo, ((W - photo.width) // 2, BAR + (H - BAR - photo.height) // 2))
+        d.text((50, BAR // 2), "RÜCKRUF", font=font(True, 56), fill="white", anchor="lm")
+        d.text((W - 50, BAR // 2), "Wischen →", font=font(True, 44), fill="white", anchor="rm")
 
         path = IMG_DIR / f"{w['id']}_product.jpg"
-        canvas.save(path, "JPEG", quality=90)
+        canvas.save(path, "JPEG", quality=92)
         return path
     return None
 

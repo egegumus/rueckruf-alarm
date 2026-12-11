@@ -12,7 +12,7 @@ IG = "https://graph.facebook.com/v21.0"
 MAX_POSTS_PER_RUN = 1          # normal mode: 1 per run (runs every 15 min) - account is under spam watch
 NORMAL_PAUSE_SECONDS = 180     # normal mode: 3 min between posts
 PHOTO_WAIT_HOURS = 6           # no photo found? retry for up to N hours before posting with placeholder
-MAX_AGE_DAYS = 3               # normal mode only posts notices from the last N days
+MAX_AGE_DAYS = 7               # normal mode only posts notices from the last N days
 MAX_BACKFILL_PER_RUN = 25      # backfill mode (one run does the whole backfill)
 BACKFILL_PAUSE_SECONDS = 300   # 5 min between backfill posts (faster triggered Instagram's spam block)
 

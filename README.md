@@ -1,4 +1,4 @@
-# rueckruf-alarm
+﻿# rueckruf-alarm
 
 Unofficial bot that mirrors food warnings from [lebensmittelwarnung.de](https://www.lebensmittelwarnung.de) to Instagram ([@rueckruf.alarm](https://www.instagram.com/rueckruf.alarm/)).
 
@@ -8,11 +8,11 @@ Unofficial bot that mirrors food warnings from [lebensmittelwarnung.de](https://
 
 Every 10 minutes, GitHub Actions:
 
-1. Fetches the latest warnings from the official [RSS feed](https://www.lebensmittelwarnung.de/___LMW-Redaktion/RSSNewsfeed/rssnewsfeed_node.html) of lebensmittelwarnung.de (the bund.dev API stopped updating in Aug 2026). Only notices from the last 3 days are posted automatically.
+1. Fetches the latest warnings from the official [RSS feed](https://www.lebensmittelwarnung.de/___LMW-Redaktion/RSSNewsfeed/rssnewsfeed_node.html) of lebensmittelwarnung.de (the bund.dev API stopped updating in Aug 2026). Only notices from the last 7 days are posted automatically.
 2. For each new warning, renders:
-   - **Product image**: photo with a `RÜCKRUF – <manufacturer>` header
+   - **Product image**: photo with a `RÃœCKRUF â€“ <manufacturer>` header
    - **Info card**: product, manufacturer, reason, affected states, date
-   - **Story**: 1080×1920, with a "tap profile" call to action
+   - **Story**: 1080Ã—1920, with a "tap profile" call to action
 3. Commits the images to this repo, so Instagram can download them.
 4. Publishes a **carousel post** (product image + info card) and a **Story** through the Instagram Graph API.
 5. Saves which warnings were posted (`posted.json`, `published.json`).
@@ -38,29 +38,29 @@ Base tags, plus tags derived from keywords (hazard, product group, retailer), th
 | `bot.py` | the whole bot |
 | `.github/workflows/post.yml` | schedule (every 10 min) + manual backfill |
 | `posted.json` | warning IDs to skip (incl. everything marked by `init`) |
-| `published.json` | warning ID → Instagram media ID of every published post |
+| `published.json` | warning ID â†’ Instagram media ID of every published post |
 | `images/` | rendered images (committed by the bot) |
 | `overrides/` | optional manual product photos |
 | `fonts/` | Roboto (Bold/Regular) |
 
 ## Setup
 
-Repository secrets (**Settings → Secrets and variables → Actions**):
+Repository secrets (**Settings â†’ Secrets and variables â†’ Actions**):
 
 | Secret | Value |
 |--------|-------|
-| `IG_TOKEN` | Instagram Graph API access token (`EAA…`) with `instagram_basic` + `instagram_content_publish` |
+| `IG_TOKEN` | Instagram Graph API access token (`EAAâ€¦`) with `instagram_basic` + `instagram_content_publish` |
 | `IG_USER_ID` | Instagram account ID |
 
-Also required: **Settings → Actions → General → Workflow permissions → Read and write**. The repo must be **public** (Instagram downloads the images from it).
+Also required: **Settings â†’ Actions â†’ General â†’ Workflow permissions â†’ Read and write**. The repo must be **public** (Instagram downloads the images from it).
 
 ## Usage
 
 ### Automatic
-Nothing to do. New warnings are posted within ~10–25 minutes (GitHub may delay scheduled runs).
+Nothing to do. New warnings are posted within ~10â€“25 minutes (GitHub may delay scheduled runs).
 
 ### Backfill (post existing warnings)
-**Actions → post-warnings → Run workflow**, enter a number N for `backfill`.
+**Actions â†’ post-warnings â†’ Run workflow**, enter a number N for `backfill`.
 
 - Posts the newest N warnings, oldest first (newest ends up on top of the feed).
 - 25 posts per run max, 1 minute apart (a run of 20 takes ~25 min).

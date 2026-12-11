@@ -8,7 +8,7 @@ Unofficial bot that mirrors food warnings from [lebensmittelwarnung.de](https://
 
 Every 10 minutes, GitHub Actions:
 
-1. Fetches the latest warnings from the official API ([bund.dev](https://lebensmittelwarnung.api.bund.dev)).
+1. Fetches the latest warnings from the official [RSS feed](https://www.lebensmittelwarnung.de/___LMW-Redaktion/RSSNewsfeed/rssnewsfeed_node.html) of lebensmittelwarnung.de (the bund.dev API stopped updating in Aug 2026). Only notices from the last 3 days are posted automatically.
 2. For each new warning, renders:
    - **Product image**: photo with a `RÜCKRUF – <manufacturer>` header
    - **Info card**: product, manufacturer, reason, affected states, date

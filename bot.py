@@ -1,14 +1,17 @@
-import io, json, os, re, sys, textwrap, time, datetime as dt
+import html, io, json, os, re, sys, textwrap, time, datetime as dt
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-DATA_API = "https://megov.bayern.de/verbraucherschutz/baystmuv-verbraucherinfo/rest/api/warnings/merged"
-DATA_AUTH = "baystmuv-vi-1.0 os=ios, key=9d9e8972-ff15-4943-8fea-117b5a973c61"
+FEED_URL = "https://www.lebensmittelwarnung.de/___LMW-Redaktion/RSSNewsfeed/Functions/RssFeeds/rssnewsfeed_Alle_DE.xml?nn=314268"
 IG = "https://graph.facebook.com/v21.0"
 
-MAX_POSTS_PER_RUN = 5          # normal mode
+MAX_POSTS_PER_RUN = 3          # normal mode
+NORMAL_PAUSE_SECONDS = 180     # normal mode: 3 min between posts
+MAX_AGE_DAYS = 3               # normal mode only posts notices from the last N days
 MAX_BACKFILL_PER_RUN = 25      # backfill mode (one run does the whole backfill)
 BACKFILL_PAUSE_SECONDS = 300   # 5 min between backfill posts (faster triggered Instagram's spam block)
 
@@ -34,12 +37,48 @@ def backfill_n():
 
 
 # ---------------- data ----------------
+def _clean(s):
+    """HTML fragment -> plain text."""
+    s = re.sub(r"<br\s*/?>", "\n", s or "")
+    s = html.unescape(re.sub(r"<[^>]+>", "", s))
+    return "\n".join(" ".join(line.split()) for line in s.splitlines()).strip()
+
+
+def _field(desc, label):
+    """Value after <b>Label...</b> up to the next <br/><b> in the RSS description."""
+    m = re.search(rf"<b>\s*{label}[^<]*</b>(.*?)(?=<br\s*/?>\s*<b>|$)", desc, re.S | re.I)
+    return _clean(m.group(1)) if m else ""
+
+
+_FEED_CACHE = []
+
+
 def fetch_warnings(rows=30):
-    body = {"food": {"rows": rows, "sort": "publishedDate desc, title asc",
-                     "start": 0, "fq": ["publishedDate > 0"]}}
-    r = requests.post(DATA_API, json=body, headers={"Authorization": DATA_AUTH}, timeout=30)
-    r.raise_for_status()
-    return r.json()["response"]["docs"]
+    """Warnings from the official RSS feed of lebensmittelwarnung.de, newest first.
+    (The bund.dev API stopped updating in Aug 2026.)"""
+    if not _FEED_CACHE:
+        r = requests.get(FEED_URL, headers=UA, timeout=30)
+        r.raise_for_status()
+        for it in ET.fromstring(r.content).findall("./channel/item"):
+            link = (it.findtext("link") or "").strip()
+            desc = it.findtext("description") or ""
+            title = _clean(it.findtext("title"))
+            states = _field(desc, "Betroffene Bundesl")
+            _FEED_CACHE.append({
+                "id": link.rstrip("/").split("/")[-2],   # folder name of the notice, stable + unique
+                "title": title,
+                "link": link,
+                "publishedDate": int(parsedate_to_datetime(it.findtext("pubDate")).timestamp() * 1000),
+                "warning": _field(desc, "Grund der Meldung"),
+                "affectedStates": [s.strip() for s in re.split(r",|\n", states) if s.strip()],
+                "product": {
+                    "productName": title,
+                    "manufacturer": _field(desc, "Hersteller"),
+                    "imageUrls": [html.unescape(u) for u in re.findall(r'<img[^>]+src="([^"]+)"', desc)],
+                },
+            })
+        _FEED_CACHE.sort(key=lambda w: w["publishedDate"], reverse=True)
+    return _FEED_CACHE[:rows]
 
 
 BACKFILL_STORIES = 3   # in backfill mode, also post Stories for the N newest warnings
@@ -66,7 +105,9 @@ def candidates():
         limit = MAX_BACKFILL_PER_RUN
     else:
         seen = set(load(SEEN, []))
-        ws = [w for w in fetch_warnings() if str(w["id"]) not in seen and str(w["id"]) not in published]
+        cutoff = (time.time() - MAX_AGE_DAYS * 86400) * 1000   # never auto-post old notices
+        ws = [w for w in fetch_warnings() if str(w["id"]) not in seen and str(w["id"]) not in published
+              and w["publishedDate"] >= cutoff]
         limit = MAX_POSTS_PER_RUN
     return sorted(ws, key=lambda w: w["publishedDate"])[:limit]
 
@@ -603,7 +644,7 @@ def caption(w):
     keep = lambda lines: [l for l in lines if l.strip() and not l.rstrip().endswith(":")]
     german = keep([
         f"⚠️ {w.get('title', '')}",
-        f"Produkt: {p.get('productName', '')}",
+        f"Produkt: {p.get('productName', '') if p.get('productName') != w.get('title') else ''}",
         f"Hersteller: {re.sub(rf'^\s*{MANU_LABEL}\s*', '', str(p.get('manufacturer', '')), flags=re.I)}",
         f"Grund: {w.get('warning', '')}",
         f"Betroffen: {', '.join(state_names(w))}",
@@ -756,8 +797,8 @@ def cmd_publish():
         if quota_left() < need:
             print("Publishing quota reached, stopping. Remaining posts follow in the next runs.")
             break
-        if backfill and n > 0:
-            time.sleep(BACKFILL_PAUSE_SECONDS)
+        if n > 0:   # space posts out; bursts triggered Instagram's spam block
+            time.sleep(BACKFILL_PAUSE_SECONDS if backfill else NORMAL_PAUSE_SECONDS)
 
         urls = [raw_url(p) for p in (prod, card) if p.exists()]
         try:

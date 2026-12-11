@@ -1,4 +1,4 @@
 {
- "reason": "17841475144521759/media_publish: {\"error\":{\"message\":\"Application request limit reached\",\"code\":4,\"type\":\"OAuthException\",\"error_subcode\":2207051,\"is_transient\":false,\"error_user_msg\":\"We restrict certain activity to protect our community. Tell us if you think we made a mistake.\",\"error_user_title\":",
- "until": "2026-12-12T17:58:15.828375+00:00"
+ "reason": "Second Instagram action block (2207051) on 2026-12-11",
+ "until": "2026-12-13T18:00:49.153546+00:00"
 }

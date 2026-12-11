@@ -9,8 +9,9 @@ from PIL import Image, ImageDraw, ImageFont
 FEED_URL = "https://www.lebensmittelwarnung.de/___LMW-Redaktion/RSSNewsfeed/Functions/RssFeeds/rssnewsfeed_Alle_DE.xml?nn=314268"
 IG = "https://graph.facebook.com/v21.0"
 
-MAX_POSTS_PER_RUN = 3          # normal mode
+MAX_POSTS_PER_RUN = 1          # normal mode: 1 per run (runs every 15 min) - account is under spam watch
 NORMAL_PAUSE_SECONDS = 180     # normal mode: 3 min between posts
+PHOTO_WAIT_HOURS = 6           # no photo found? retry for up to N hours before posting with placeholder
 MAX_AGE_DAYS = 3               # normal mode only posts notices from the last N days
 MAX_BACKFILL_PER_RUN = 25      # backfill mode (one run does the whole backfill)
 BACKFILL_PAUSE_SECONDS = 300   # 5 min between backfill posts (faster triggered Instagram's spam block)
@@ -18,7 +19,7 @@ BACKFILL_PAUSE_SECONDS = 300   # 5 min between backfill posts (faster triggered 
 SEEN = Path("posted.json")         # IDs to skip in normal mode (incl. those marked by `init`)
 PUBLISHED = Path("published.json") # IDs actually posted -> media IDs (prevents duplicates)
 PAUSE = Path("pause.json")         # set when Instagram blocks publishing; runs skip posting until then
-PAUSE_HOURS = 24
+PAUSE_HOURS = 48
 IMG_DIR = Path("images")
 UA = {"User-Agent": "Mozilla/5.0 (rueckruf-alarm bot)"}
 
@@ -307,11 +308,14 @@ def web_image_urls(w):
     words = [x.lower() for x in re.findall(r"\w{3,}", name)]
     if not words:
         return []
-    try:
-        results = DDGS().images(name, region="de-de", safesearch="moderate", max_results=15)
-    except Exception as e:
-        print("  web search failed:", e)
-        return []
+    results = []
+    for backend in ("auto", "bing", "duckduckgo", "yahoo"):   # datacenter IPs get blocked by some engines
+        try:
+            results = DDGS().images(name, region="de-de", safesearch="moderate", max_results=15, backend=backend)
+            if results:
+                break
+        except Exception as e:
+            print(f"  web search ({backend}) failed:", str(e)[:120])
     urls = []
     for res in results:
         title = (res.get("title") or "").lower()
@@ -711,6 +715,20 @@ def post_story(url):
     return publish(create(image_url=url, media_type="STORIES"))
 
 
+def already_on_instagram(w):
+    """Media ID if one of the account's latest posts already links this warning, else None."""
+    try:
+        time.sleep(5)
+        r = requests.get(f"{IG}/{user()}/media", params={"fields": "id,caption", "limit": 15,
+                                                         "access_token": os.environ["IG_TOKEN"]}, timeout=30).json()
+        for m in r.get("data", []):
+            if w.get("link") and w["link"] in (m.get("caption") or ""):
+                return m["id"]
+    except Exception as e:
+        print("  duplicate check failed:", e)
+    return None
+
+
 def quota_left():
     try:
         r = requests.get(f"{IG}/{user()}/content_publishing_limit",
@@ -753,6 +771,12 @@ def cmd_render():
     for w in candidates():
         prod, card, story = paths(w)
         print("Rendering", w["id"], "-", w.get("title", "")[:60])
+        age_h = (time.time() * 1000 - w["publishedDate"]) / 3.6e6
+        if best_photo(w)[0] is None and not backfill_n() and age_h < PHOTO_WAIT_HOURS:
+            print(f"  no photo yet -> not posting now, retrying next run (gives up after {PHOTO_WAIT_HOURS}h)")
+            for p in (prod, card, story):
+                p.unlink(missing_ok=True)
+            continue
         render_product(w)
         render_card(w, 1350, card, "LEBENSMITTELWARNUNG")
         if wants_story(w, ids):
@@ -801,10 +825,26 @@ def cmd_publish():
             time.sleep(BACKFILL_PAUSE_SECONDS if backfill else NORMAL_PAUSE_SECONDS)
 
         urls = [raw_url(p) for p in (prod, card) if p.exists()]
+        existing = already_on_instagram(w)
+        if existing:
+            print("Already on Instagram, recording only:", wid, "->", existing)
+            published[wid] = existing
+            seen.add(wid)
+            save(PUBLISHED, published)
+            save(SEEN, sorted(seen))
+            continue
         try:
             media_id = post_feed(urls, caption(w))
         except Exception as e:
             if is_blocked_error(e):
+                # Instagram sometimes publishes despite returning the block error -> record it to avoid duplicates
+                existing = already_on_instagram(w)
+                if existing:
+                    print("Published despite block error:", wid, "->", existing)
+                    published[wid] = existing
+                    seen.add(wid)
+                    save(PUBLISHED, published)
+                    save(SEEN, sorted(seen))
                 pause_publishing(PAUSE_HOURS, str(e))
                 return
             raise

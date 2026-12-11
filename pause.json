@@ -1,4 +1,4 @@
 {
- "reason": "Instagram action block (2207051) on 2026-12-09, set manually",
- "until": "2026-12-10T21:59:02.256046+00:00"
+ "reason": "17841475144521759/media_publish: {\"error\":{\"message\":\"Application request limit reached\",\"code\":4,\"type\":\"OAuthException\",\"error_subcode\":2207051,\"is_transient\":false,\"error_user_msg\":\"We restrict certain activity to protect our community. Tell us if you think we made a mistake.\",\"error_user_title\":",
+ "until": "2026-12-12T17:58:15.828375+00:00"
 }

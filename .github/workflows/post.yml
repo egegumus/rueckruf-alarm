@@ -24,6 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Get latest state (queued runs start from an older commit)
+        run: git pull -q origin main
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -39,7 +42,7 @@ jobs:
           git config user.name "rueckruf-bot"
           git config user.email "rueckruf-bot@users.noreply.github.com"
           git add images/
-          git diff --cached --quiet || (git commit -m "Add images" && git push && sleep 15)
+          git diff --cached --quiet || (git commit -m "Add images" && git pull --rebase -q origin main && git push && sleep 15)
 
       - name: Publish
         run: python bot.py publish
@@ -52,4 +55,4 @@ jobs:
         run: |
           git add posted.json published.json
           for f in pause.json story_pause.json storied.json; do if [ -f $f ]; then git add $f; fi; done
-          git diff --cached --quiet || (git commit -m "Update state" && git push)
+          git diff --cached --quiet || (git commit -m "Update state" && git pull --rebase -q origin main && git push)

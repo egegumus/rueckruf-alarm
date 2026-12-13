@@ -19,6 +19,8 @@ BACKFILL_PAUSE_SECONDS = 300   # 5 min between backfill posts (faster triggered 
 SEEN = Path("posted.json")         # IDs to skip in normal mode (incl. those marked by `init`)
 PUBLISHED = Path("published.json") # IDs actually posted -> media IDs (prevents duplicates)
 PAUSE = Path("pause.json")         # set when Instagram blocks publishing; runs skip posting until then
+STORY_PAUSE = Path("story_pause.json")  # same, for Stories (Story-only mode while the feed is blocked)
+STORIED = Path("storied.json")     # warnings already shown as Story (avoid repeating Stories)
 PAUSE_HOURS = 48
 IMG_DIR = Path("images")
 UA = {"User-Agent": "Mozilla/5.0 (rueckruf-alarm bot)"}
@@ -790,22 +792,52 @@ def is_blocked_error(e):
     return any(x in s for x in ("2207051", "action is blocked", '"code":4,', '"code":9,', '"code":32,', "request limit"))
 
 
-def pause_publishing(hours, reason):
+def pause_publishing(hours, reason, path=None):
+    path = path or PAUSE
     until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
-    save(PAUSE, {"until": until.isoformat(), "reason": reason[:300]})
-    print(f"Instagram blocked publishing. Pausing until {until:%Y-%m-%d %H:%M} UTC. Reason: {reason[:200]}")
+    save(path, {"until": until.isoformat(), "reason": reason[:300]})
+    print(f"Instagram blocked publishing ({path}). Pausing until {until:%Y-%m-%d %H:%M} UTC. Reason: {reason[:200]}")
 
 
-def paused():
-    p = load(PAUSE, {})
+def paused(path=None):
+    p = load(path or PAUSE, {})
     if p.get("until") and dt.datetime.fromisoformat(p["until"]) > dt.datetime.now(dt.timezone.utc):
-        print(f"Publishing paused until {p['until']} (Instagram block). Skipping this run.")
+        print(f"Paused until {p['until']} ({path or PAUSE}).")
         return True
     return False
 
 
+def publish_stories_only():
+    """Feed is blocked: post new warnings as Stories only (Stories often still work during a feed block).
+    The feed posts follow automatically once the feed pause ends."""
+    if paused(STORY_PAUSE):
+        return
+    storied = load(STORIED, {})
+    for w in candidates():
+        wid = str(w["id"])
+        story = paths(w)[2]
+        if wid in storied:
+            continue
+        if not story.exists():
+            print("Skipping story (not rendered):", wid)
+            continue
+        try:
+            media_id = post_story(raw_url(story))
+        except Exception as e:
+            print("  story failed:", e)
+            if is_blocked_error(e):
+                pause_publishing(PAUSE_HOURS, str(e), STORY_PAUSE)
+            return
+        print("Story-only (feed blocked):", wid, "->", media_id)
+        storied[wid] = media_id
+        save(STORIED, storied)
+        return   # one per run
+
+
 def cmd_publish():
     if paused():
+        print("Feed blocked -> trying Story-only mode.")
+        publish_stories_only()
         return
     seen, published = set(load(SEEN, [])), load(PUBLISHED, {})
     backfill = backfill_n()
@@ -816,7 +848,7 @@ def cmd_publish():
         if not card.exists():
             print("Skipping (not rendered):", wid)
             continue
-        with_story = wants_story(w, ids) and story.exists()
+        with_story = wants_story(w, ids) and story.exists() and wid not in load(STORIED, {})
         need = 2 if with_story else 1
         if quota_left() < need:
             print("Publishing quota reached, stopping. Remaining posts follow in the next runs.")

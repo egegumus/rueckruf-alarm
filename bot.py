@@ -60,8 +60,19 @@ def fetch_warnings(rows=30):
     """Warnings from the official RSS feed of lebensmittelwarnung.de, newest first.
     (The bund.dev API stopped updating in Aug 2026.)"""
     if not _FEED_CACHE:
-        r = requests.get(FEED_URL, headers=UA, timeout=30)
-        r.raise_for_status()
+        r = None
+        for attempt in range(4):   # the site sometimes drops connections for a while
+            try:
+                r = requests.get(FEED_URL, headers=UA, timeout=30)
+                r.raise_for_status()
+                break
+            except requests.RequestException as e:
+                print(f"  feed attempt {attempt + 1} failed: {e}")
+                r = None
+                time.sleep(10 * (attempt + 1))
+        if r is None:
+            print("lebensmittelwarnung.de not reachable right now - skipping this run, next run retries.")
+            sys.exit(0)
         for it in ET.fromstring(r.content).findall("./channel/item"):
             link = (it.findtext("link") or "").strip()
             desc = it.findtext("description") or ""
@@ -100,7 +111,12 @@ def wants_story(w, ids):
     return ids is None or str(w["id"]) in ids
 
 
-def candidates():
+def feed_paused():
+    p = load(PAUSE, {})
+    return bool(p.get("until")) and dt.datetime.fromisoformat(p["until"]) > dt.datetime.now(dt.timezone.utc)
+
+
+def candidates(limit=None):
     published = load(PUBLISHED, {})
     n = backfill_n()
     if n:
@@ -109,8 +125,8 @@ def candidates():
     else:
         seen = set(load(SEEN, []))
         cutoff = (time.time() - MAX_AGE_DAYS * 86400) * 1000   # never auto-post old notices
-        ws = [w for w in fetch_warnings() if str(w["id"]) not in seen and str(w["id"]) not in published
-              and w["publishedDate"] >= cutoff]
+        skip = seen | set(published) | (set(load(STORIED, {})) if feed_paused() else set())
+        ws = [w for w in fetch_warnings() if str(w["id"]) not in skip and w["publishedDate"] >= cutoff]
         limit = MAX_POSTS_PER_RUN
     return sorted(ws, key=lambda w: w["publishedDate"])[:limit]
 
